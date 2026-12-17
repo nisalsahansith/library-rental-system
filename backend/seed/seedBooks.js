@@ -1,8 +1,10 @@
-
 const mongoose = require("mongoose");
+const { Readable } = require("stream");
 require("dotenv").config();
 
 const Book = require("../models/Book");
+const getGridFSBucket = require("../config/gridfs");
+const validateImage = require("../utils/validateImage");
 
 const books = [
   {
@@ -187,27 +189,154 @@ const books = [
   }
 ];
 
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const getBookCover = async (title, author) => {
+  const searchUrl = new URL("https://openlibrary.org/search.json");
+
+  searchUrl.searchParams.set("title", title);
+  searchUrl.searchParams.set("author", author);
+  searchUrl.searchParams.set("fields", "cover_i");
+  searchUrl.searchParams.set("limit", "1");
+
+  const searchResponse = await fetch(searchUrl);
+
+  if (!searchResponse.ok) {
+    throw new Error("Open Library search failed");
+  }
+
+  const searchData = await searchResponse.json();
+  const coverId = searchData.docs?.[0]?.cover_i;
+
+  if (!coverId) {
+    return null;
+  }
+
+  const imageUrl = `https://covers.openlibrary.org/b/id/${coverId}-L.jpg`;
+
+  const imageResponse = await fetch(imageUrl);
+
+  if (!imageResponse.ok) {
+    throw new Error("Could not download cover image");
+  }
+
+  const buffer = Buffer.from(await imageResponse.arrayBuffer());
+  const contentType = validateImage(buffer);
+
+  if (!contentType) {
+    throw new Error("Downloaded image is not a valid supported image");
+  }
+
+  return { buffer, contentType };
+};
+
+const uploadCoverToGridFS = async (book, cover) => {
+  const bucket = getGridFSBucket();
+
+  const uploadStream = bucket.openUploadStream(
+    `${book._id}-${book.title.replace(/[^a-zA-Z0-9]/g, "_")}`,
+    {
+      contentType: cover.contentType,
+      metadata: {
+        bookId: book._id,
+        contentType: cover.contentType
+      }
+    }
+  );
+
+  await new Promise((resolve, reject) => {
+    uploadStream.once("finish", resolve);
+    uploadStream.once("error", reject);
+
+    Readable.from([cover.buffer]).pipe(uploadStream);
+  });
+
+  await Book.updateOne(
+    { _id: book._id },
+    {
+      $set: {
+        coverImageId: uploadStream.id,
+        coverImageContentType: cover.contentType
+      }
+    }
+  );
+};
+
 const seedBooks = async () => {
   try {
     await mongoose.connect(process.env.MONGO_URI);
 
-    const existingCount = await Book.countDocuments();
+    console.log("Connected to MongoDB.");
 
-    if (existingCount > 0) {
-      console.log(
-        `Seeding skipped. ${existingCount} books already exist.`
-      );
-      return;
+    let insertedCount = 0;
+    let uploadedCount = 0;
+    let skippedCount = 0;
+    let failedCount = 0;
+
+    for (const bookData of books) {
+      try {
+        // Find an existing book or create a new one.
+        const existingBook = await Book.findOne({
+          title: bookData.title,
+          author: bookData.author
+        });
+
+        let book = existingBook;
+
+        if (!book) {
+          book = await Book.create(bookData);
+          insertedCount++;
+          console.log(`Book inserted: ${book.title}`);
+        }
+
+        // Preserve an existing cover.
+        if (book.coverImageId) {
+          console.log(`Cover already exists: ${book.title}`);
+          skippedCount++;
+          continue;
+        }
+
+        // Search and download the book cover.
+        const cover = await getBookCover(
+          book.title,
+          book.author
+        );
+
+        if (!cover) {
+          console.log(`No cover found: ${book.title}`);
+          failedCount++;
+          continue;
+        }
+
+        // Upload the image into MongoDB GridFS.
+        await uploadCoverToGridFS(book, cover);
+
+        uploadedCount++;
+        console.log(`Cover uploaded: ${book.title}`);
+
+        // Avoid sending too many requests too quickly.
+        await delay(300);
+
+      } catch (error) {
+        failedCount++;
+        console.error(
+          `Failed: ${bookData.title} - ${error.message}`
+        );
+      }
     }
 
-    await Book.insertMany(books);
-
-    console.log(`${books.length} books inserted successfully!`);
+    console.log("\n========== SEED SUMMARY ==========");
+    console.log(`New books inserted: ${insertedCount}`);
+    console.log(`Covers uploaded: ${uploadedCount}`);
+    console.log(`Existing covers skipped: ${skippedCount}`);
+    console.log(`Failed or unavailable: ${failedCount}`);
+    console.log("==================================");
 
   } catch (error) {
     console.error("Seeding error:", error.message);
   } finally {
     await mongoose.disconnect();
+    console.log("MongoDB disconnected.");
   }
 };
 

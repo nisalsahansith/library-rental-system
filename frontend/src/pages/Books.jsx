@@ -101,14 +101,14 @@ const Books = () => {
           <option value="E-Book">E-Book</option>
         </select>
 
-        <select
+        {/* <select
           value={availability}
           onChange={handleFilterChange(setAvailability)}
         >
           <option value="">All Availability</option>
           <option value="true">Available</option>
           <option value="false">Unavailable</option>
-        </select>
+        </select> */}
       </div>
 
       {loading && <p className="catalog-message">Loading books...</p>}
